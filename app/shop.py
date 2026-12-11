@@ -3,7 +3,9 @@ import os
 import secrets
 
 import psycopg
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
@@ -12,6 +14,16 @@ SERVICE_ID = "jusnity-card-retention-lab"
 VARIANT = "hardened-solution"
 
 app = FastAPI(title="Lab Commerce Order API (hardened solution)", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(RequestValidationError)
+def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """422 応答に送信値（カード番号・セキュリティコード等）をエコーしない。"""
+    sanitized = [
+        {"loc": err.get("loc"), "msg": err.get("msg"), "type": err.get("type")}
+        for err in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": sanitized})
 
 
 def db() -> psycopg.Connection:

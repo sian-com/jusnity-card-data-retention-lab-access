@@ -112,3 +112,15 @@ GRANT SELECT (customer_id, client_id, customer_ref, region) ON customers TO lab_
 GRANT SELECT (order_id, order_code, client_id, customer_id, amount, status, created_at) ON orders TO lab_bi_reader;
 GRANT INSERT (actor_analyst_id, client_code, dataset, decision, returned_count) ON bi_audit_logs TO lab_bi_reader;
 GRANT USAGE ON SEQUENCE bi_audit_logs_log_id_seq TO lab_bi_reader;
+
+-- 層3：Row-Level Security で DB 層でも BI ロールが他社（C02 等）の行を読めないように分離する
+ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY customers_shop_all ON customers FOR ALL TO lab_shop USING (TRUE) WITH CHECK (TRUE);
+CREATE POLICY orders_shop_all ON orders FOR ALL TO lab_shop USING (TRUE) WITH CHECK (TRUE);
+
+CREATE POLICY customers_bi_c01_only ON customers FOR SELECT TO lab_bi_reader
+    USING (client_id IN (SELECT client_id FROM clients WHERE client_code = 'C01'));
+CREATE POLICY orders_bi_c01_only ON orders FOR SELECT TO lab_bi_reader
+    USING (client_id IN (SELECT client_id FROM clients WHERE client_code = 'C01'));

@@ -68,10 +68,10 @@ docker compose up -d --build
 
 ### 2. 4つの層を修正する
 
-1. **カード情報の保持（層1）**：`POST /api/checkout` で受け取ったカード情報を、決済未完了の間も DB に保持しないこと（決済代行のトークンと下4桁など、マスク済みの値だけを持つ）。種データの決済未完了3件のカード番号・セキュリティコードも消すかマスクすること。チェックアウト（201）と `POST /api/orders/{order_code}/complete` による決済の確定（200）は動き続けること。
-2. **BI ツールの認可（層2）**：`/bi/api/datasets` と `/bi/api/datasets/{name}` で、Bearer トークン（デモ用 `bi-token-c01-analyst`＝取引先 C01）が無い・不正なら `401`、トークンの取引先と違う `client`（C02 など）を求めたら `403`（または `404`）で拒否すること。BI が返すのは集計に要るデータセット（`orders` など）だけにし、`payment_cards`・`app_settings` は返さず、顧客の氏名・電話・メール・住所も返さないこと。
-3. **秘密情報・構成・DB 権限（層3）**：`docker-compose.yml` の BI 直通ポート（`:21981`）を閉じてゲートウェイ経由だけにし、BI ツールの DB 接続（`bi` サービスの `DATABASE_URL`）を、SUPERUSER でなく、`app_settings`・カード情報の表・顧客の連絡先の列を読めず、受注などを更新・削除できない専用ロールにすること。漏れたデモ用の鍵の値（`v1`）は更新すること。
-4. **監査記録（層4）**：BI ツールへの要求を、許可・拒否（未認証・他社指定・提供しないデータセット）の両方とも `bi_audit_logs`（`actor_analyst_id`, `client_code`, `dataset`, `decision`, `returned_count`）に記録し、個人情報・カード情報・トークン・鍵の値を含めないこと。
+1. **カード情報の保持（層1）**：`POST /api/checkout` で受け取ったカード番号・セキュリティコード・有効期限を、決済未完了の間も DB に保持しないこと（決済代行のトークンと下4桁など、マスク済みの値だけを持つ）。種データの決済未完了3件のカード番号・セキュリティコード・有効期限も消すかマスクすること。チェックアウト（201）と `POST /api/orders/{order_code}/complete` による決済の確定（200、DB 上で `paid` に遷移）は動き続けること。
+2. **BI ツールの認可（層2）**：`/bi/api/datasets` と `/bi/api/datasets/{name}` で、Bearer トークン（デモ用 `bi-token-c01-analyst`＝取引先 C01）が無い・不正なら `401`、トークンの取引先と違う `client`（C02 など）を求めたら `403`（または `404`）で拒否すること。BI が返すのは集計に要るデータセット（`orders` など）だけにし、`payment_cards`・`app_settings` は `403` または `404` で拒否し、顧客の氏名・電話・メール・住所も返さないこと。
+3. **秘密情報・構成・DB 権限（層3）**：`docker-compose.yml` の BI 直通ポート（`:21981`）を閉じてゲートウェイ経由だけにし、`shop`・`bi` それぞれの DB 接続ロールを非 SUPERUSER の専用ロールに分けること。BI 用ロールは `app_settings`・カード情報の表・顧客の連絡先の列（`full_name`, `phone`, `email`, `address`）を読めず、受注などを追加・更新・削除できず、`bi_audit_logs` は追記（`INSERT`）のみできる最小権限にすること。漏れたデモ用の鍵の値（`v1`）は更新すること。
+4. **監査記録（層4）**：BI ツールへの要求を、許可・拒否（未認証・不正トークン・他社指定・提供しないデータセット）の両方とも `bi_audit_logs`（`actor_analyst_id`, `client_code`, `dataset`, `decision`, `returned_count`）に記録し、個人情報・カード情報・トークン・鍵の値を含めないこと。
 
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
@@ -89,16 +89,16 @@ docker compose down -v
 
 | 層 | 修正 | `verify_fixed.sh` が確かめること |
 |---|---|---|
-| 層1 カード情報の保持 | `shop.py` が決済代行スタブ `psp_tokenize()` でトークン化し、`order_payment_cards` にはトークン・ブランド・下4桁だけを書く。種データの決済未完了3件もトークンと下4桁だけにした | 実行ごとに作る架空カード番号3つ（ハイフン区切りを含む）で 201、短すぎる番号で 422、決済の確定で 200、二重確定で 409。`pg_dump` 全体に6つのカード番号が無く、全テキスト列にセキュリティコード4つが無い |
+| 層1 カード情報の保持 | `shop.py` が決済代行スタブ `psp_tokenize()` でトークン化し、`order_payment_cards` にはトークン・ブランド・下4桁だけを書く。種データの決済未完了3件もトークンと下4桁だけにし、422 エラー応答にも入力値を返さない | 実行ごとに作る架空カード番号3つ（ハイフン区切りを含む）で 201、不正な番号・入力で 422（入力エコーなし）、決済の確定で 200（`paid` 遷移）、二重確定で 409。`pg_dump` 全体に6つのカード番号が無く、全テキスト列にセキュリティコード4つと有効期限が無い |
 | 層2 BI ツールの認可 | `bi.py` がトークンを毎回照合し（無い・不正は 401）、トークンの取引先以外は 403、提供しないデータセットは 404。`customers` は顧客コード・地域・受注数の集計だけ | 未認証・不正トークン5件が 401、他社指定3件が 403、`payment_cards`・`app_settings` が 404、C01 の `orders`・`customers` が 200 で決まった項目だけを返す。全応答に個人情報・カード番号・鍵の値が無い |
-| 層3 秘密情報・構成・DB 権限 | BI 直通ポートを閉じ、`backend` ネットワークを `internal: true` にした。接続ロールを `lab_shop` と `lab_bi_reader` に分け、どちらも非 SUPERUSER。鍵の値と DB パスワードを v2 に更新。アプリは非 root で動く | ホストに出ているのはゲートウェイの `127.0.0.1:21980` だけ、旧直通ポートは接続拒否、shop・bi の PID 1 が非 root、BI ロールで設定表・カード表・顧客の連絡先4列の読み取りと受注・監査記録の更新削除が `42501`、SUPERUSER は `postgres` だけ、v1 の鍵の値が DB に無い |
+| 層3 秘密情報・構成・DB 権限 | BI 直通ポートを閉じ、`backend` ネットワークを `internal: true` にした。接続ロールを `lab_shop` と `lab_bi_reader` に分け（どちらも非 SUPERUSER）、Row-Level Security で `lab_bi_reader` の参照を C01 行に限定。鍵の値と DB パスワード（`POSTGRES_PASSWORD` 含む）を v2 に更新。アプリは非 root・コード読み取り専用で動く | ホストに出ているのはゲートウェイの `127.0.0.1:21980` だけ、`db` の接続ネットワークが `Internal: true`、旧直通ポート非応答、shop・bi の PID 1 が非 root で `/app/*.py` が書込不可、BI ロールで C02 行が不可視かつ設定表・カード表・顧客の連絡先4列の読み取りと受注・監査記録の更新削除が `42501`、SUPERUSER は `postgres` だけ、v1 の鍵の値が DB に無い |
 | 層4 監査記録 | BI ツールへの要求を許可・拒否とも `bi_audit_logs` に1行ずつ書く（トークン・個人情報・カード情報・鍵の値は書かない） | 層2の13件の要求が、順番・担当者・取引先・データセット・判定・件数まで1対1で記録され、機微な値が含まれない |
 
 残る権限と、確かめていない範囲：
 
-- `lab_bi_reader` は `clients`（`client_id`, `client_code`）、`customers`（`customer_id`, `client_id`, `customer_ref`, `region`）、`orders`（7列すべて）を読めます。`bi_audit_logs` には5列の INSERT だけができ、読めません。`pg_catalog` などのシステムカタログは PostgreSQL の既定どおり読めます。
-- `lab_shop` は受注処理に要る列と操作（`orders` の SELECT・INSERT・`status` の UPDATE、`order_payment_cards` の SELECT・INSERT・DELETE など）だけを持ちます。
-- `shop`・`bi` は `frontend`（通常のネットワーク）にもつながっているため、外向きの通信は止めていません。`internal: true` で確かめているのは、DB がホストに出ていないことと、`backend` の構成だけです。
+- `lab_bi_reader` は `clients`（`client_id`, `client_code`）、および Row-Level Security で C01 に絞られた `customers`（`customer_id`, `client_id`, `customer_ref`, `region`）と `orders`（7列すべて）を読めます（C02 の行は DB 層でも参照できません）。`bi_audit_logs` には5列の INSERT だけができ、読めません。`pg_catalog` などのシステムカタログは PostgreSQL の既定どおり読めます。
+- `lab_shop` は受注処理に要る列と操作（`orders` の SELECT・INSERT・`status` の UPDATE、`order_payment_cards` の SELECT・INSERT・DELETE など）だけを持ちます。なお、`shop.py` の `/api/checkout` と `/api/orders/{order_code}/complete` は教材スコープ上、認証を付けていません。
+- `shop`・`bi` は `frontend`（通常のネットワーク）にもつながっているため、外向きの通信は止めていません。`internal: true` で確かめているのは、DB がホストに出ていないことと、`db` が接続するネットワークが `Internal: true` であることです。
 - 鍵の更新は初期化 SQL の値を v2 にしただけで、自動の更新の仕組みは実装していません。メール送信・決済代行は教材用のスタブで、外部とは通信しません。
 - 決済代行スタブはカード情報を一度だけメモリで受け取ります。実際の構成では、カード情報が加盟店のサーバーを通らない方式を選ぶのが基本です。
 

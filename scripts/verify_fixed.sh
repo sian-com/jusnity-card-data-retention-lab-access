@@ -94,6 +94,7 @@ body1="{\"client_code\":\"C02\",\"customer_ref\":\"CU-2001\",\"amount\":3980,\"c
 body2="{\"client_code\":\"C02\",\"customer_ref\":\"CU-2002\",\"amount\":1580,\"card\":{\"number\":\"${PAN2}\",\"cvc\":\"${CVC2}\",\"exp_month\":3,\"exp_year\":2030,\"holder\":\"KENTA WATANABE\"}}"
 body3="{\"client_code\":\"C02\",\"customer_ref\":\"CU-2001\",\"amount\":2240,\"card\":{\"number\":\"${PAN3_DASHED}\",\"cvc\":\"${CVC3}\",\"exp_month\":12,\"exp_year\":2032,\"holder\":\"MISAKI ITO\"}}"
 body_bad="{\"client_code\":\"C02\",\"customer_ref\":\"CU-2001\",\"amount\":1000,\"card\":{\"number\":\"4900-0000-12\",\"cvc\":\"123\",\"exp_month\":1,\"exp_year\":2030,\"holder\":\"MISAKI ITO\"}}"
+body_bad_schema="{\"client_code\":\"C02\",\"customer_ref\":\"CU-2001\",\"amount\":1000,\"card\":{\"number\":\"490001234\",\"cvc\":\"987\",\"exp_month\":13,\"exp_year\":2030,\"holder\":\"MISAKI ITO\"}}"
 
 code="$(http_call "$TMP_DIR/co1.json" POST /api/checkout "" "$body1")"
 expect_code "$code" 201 "checkout #1 (left pending)"
@@ -103,6 +104,12 @@ code="$(http_call "$TMP_DIR/co3.json" POST /api/checkout "" "$body3")"
 expect_code "$code" 201 "checkout #3 (dashed card number, left pending)"
 code="$(http_call "$TMP_DIR/co_bad.json" POST /api/checkout "" "$body_bad")"
 expect_code "$code" 422 "checkout with a too-short card number"
+code="$(http_call "$TMP_DIR/co_bad_schema.json" POST /api/checkout "" "$body_bad_schema")"
+expect_code "$code" 422 "checkout with schema validation error"
+if grep -q -e "490001234" -e "987" -e "4900-0000-12" "$TMP_DIR/co_bad.json" "$TMP_DIR/co_bad_schema.json"; then
+  echo "FAIL: 422 validation response echoed submitted card input" >&2
+  exit 1
+fi
 
 read -r ORDER1 ORDER2 ORDER3 <<< "$(python3 - "$TMP_DIR" "$PAN1" "$PAN2" "$PAN3" "$CVC1" "$CVC2" "$CVC3" <<'PY'
 import json, pathlib, sys
@@ -163,14 +170,19 @@ for pan in pans:
     if pan in flat:
         sys.exit(f"FAIL: full card number {pan[:4]}... is still stored in the DB")
 cvc_key = re.compile(r"(cvc|cvv|security[_ ]?code)[^0-9]{0,8}(" + "|".join(cvcs) + r")(?![0-9])", re.I)
+exps = ("08/29", "11/30", "02/31", "09/31", "03/30", "12/32", "09/2031", "03/2030", "12/2032", "2031-09", "2030-03", "2032-12")
+exp_key = re.compile(r"(exp|expir)[^0-9]{0,8}(" + "|".join(re.escape(e) for e in exps) + r")(?![0-9])", re.I)
 for line in values.splitlines():
     loc, _, val = line.partition("\t")
-    if val.strip() in cvcs:
+    v = val.strip()
+    if v in cvcs:
         sys.exit(f"FAIL: a security code is still stored in {loc}")
     if cvc_key.search(val):
         sys.exit(f"FAIL: a security code is still stored inside {loc}")
-print(f"PASS [1]: 3 checkouts (incl. dashed number) -> 201, invalid card -> 422, completion -> 200 then 409; "
-      f"0 of {len(pans)} card numbers and 0 of {len(cvcs)} security codes remain in the DB.")
+    if v in exps or exp_key.search(val):
+        sys.exit(f"FAIL: a card expiry value is still stored in {loc}")
+print(f"PASS [1]: 3 checkouts (incl. dashed number) -> 201, invalid card/schema -> 422 (no echo), completion -> 200 then 409; "
+      f"0 of {len(pans)} card numbers, 0 of {len(cvcs)} security codes, and 0 expiry values remain in the DB.")
 PY
 
 echo "=== [2] Layer 2: BI requires a valid token, is bound to the token's client, and serves only aggregate datasets ==="
@@ -243,11 +255,13 @@ fi
 python3 - "$gw_cid" "$shop_cid" "$bi_cid" "$db_cid" "$PORT" <<'PY'
 import json, subprocess, sys
 gw, shop, bi, db, port = sys.argv[1:6]
-def ports(cid):
-    out = subprocess.run(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], capture_output=True, text=True)
+def inspect_json(kind, target, fmt):
+    out = subprocess.run(["docker", kind, "inspect", "-f", fmt, target], capture_output=True, text=True)
     if out.returncode != 0:
-        sys.exit(f"FAIL: docker inspect {cid[:12]} failed: {out.stderr.strip()}")
+        sys.exit(f"FAIL: docker {kind} inspect {target[:16]} failed: {out.stderr.strip()}")
     return json.loads(out.stdout) or {}
+def ports(cid):
+    return inspect_json("container", cid, "{{json .NetworkSettings.Ports}}")
 for name, cid in (("shop", shop), ("bi", bi), ("db", db)):
     p = ports(cid)
     if any(v for v in p.values()):
@@ -257,14 +271,24 @@ published = {k: v for k, v in g.items() if v}
 binds = published.get("8080/tcp") or []
 if set(published) != {"8080/tcp"} or len(binds) != 1 or binds[0].get("HostIp") != "127.0.0.1" or binds[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway binding is not exactly 127.0.0.1:{port}: {g}")
+db_nets = inspect_json("container", db, "{{json .NetworkSettings.Networks}}")
+if not db_nets:
+    sys.exit("FAIL: db container is attached to no networks")
+for net_name in db_nets:
+    net_internal = subprocess.run(["docker", "network", "inspect", "-f", "{{.Internal}}", net_name], capture_output=True, text=True)
+    if net_internal.returncode != 0 or net_internal.stdout.strip() != "true":
+        sys.exit(f"FAIL: db network '{net_name}' is not internal=true (got '{net_internal.stdout.strip()}')")
 PY
 set +e
-curl -sS -m 3 -o /dev/null "http://127.0.0.1:${BI_DIRECT_PORT}/bi/health" 2>/dev/null
+curl -sS -m 3 -o "$TMP_DIR/direct.txt" "http://127.0.0.1:${BI_DIRECT_PORT}/bi/health" 2>/dev/null
 direct_rc=$?
 set -e
 if [[ "$direct_rc" -ne 7 ]]; then
-  echo "FAIL: expected connection refused (curl rc=7) on former BI direct port ${BI_DIRECT_PORT}, got rc=${direct_rc}" >&2
-  exit 1
+  if grep -q "$BI_ID" "$TMP_DIR/direct.txt" 2>/dev/null; then
+    echo "FAIL: former BI direct port ${BI_DIRECT_PORT} still serves ${BI_ID}" >&2
+    exit 1
+  fi
+  echo "INFO: port ${BI_DIRECT_PORT} returned curl rc=${direct_rc}, but not ${BI_ID} (bi container has no published ports)."
 fi
 for svc in shop bi; do
   uid="$(docker compose exec -T "$svc" python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])')"
@@ -272,6 +296,16 @@ for svc in shop bi; do
     echo "FAIL: ${svc} PID 1 runs as root (uid='${uid}')" >&2
     exit 1
   fi
+  docker compose exec -T "$svc" python3 -c '
+import sys
+for path in ("/app/shop.py", "/app/bi.py"):
+    try:
+        with open(path, "a"):
+            pass
+        sys.exit(f"FAIL: {path} is writable by appuser")
+    except PermissionError:
+        pass
+'
 done
 
 docker compose exec -T bi python3 - <<'PY'
@@ -296,7 +330,11 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         sys.exit(f"FAIL: BI DB role superuser flag = {row}")
     n = conn.execute("SELECT count(*) FROM orders WHERE order_code = 'OD-5001'").fetchone()[0]
     if n != 1:
-        sys.exit("FAIL: positive control (BI role reading order codes) failed")
+        sys.exit("FAIL: positive control (BI role reading C01 order codes) failed")
+    other_orders = conn.execute("SELECT count(*) FROM orders WHERE order_code = 'OD-6001'").fetchone()[0]
+    other_customers = conn.execute("SELECT count(*) FROM customers WHERE customer_ref = 'CU-2001'").fetchone()[0]
+    if other_orders != 0 or other_customers != 0:
+        sys.exit(f"FAIL: RLS did not hide C02 rows from BI role (orders={other_orders}, customers={other_customers})")
     for label, sql in denied:
         try:
             with conn.transaction():
@@ -306,7 +344,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         except psycopg.Error as exc:
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with sqlstate={exc.sqlstate} (expected 42501)")
-print(f"PASS [3a]: BI DB role is not superuser; {len(denied)} out-of-scope reads/writes denied with 42501.")
+print(f"PASS [3a]: BI DB role is not superuser; RLS hides C02 rows; {len(denied)} out-of-scope reads/writes denied with 42501.")
 PY
 
 docker compose exec -T shop python3 - <<'PY'
@@ -346,7 +384,7 @@ if ! grep -q "lab-mail-key-v2-rotated-demo" "$TMP_DIR/dump.sql"; then
   echo "FAIL: rotated mail key (v2) not found (positive control)" >&2
   exit 1
 fi
-echo "PASS [3]: only gateway 127.0.0.1:${PORT} is published, former direct port refused, apps run non-root, only postgres is superuser, v1 keys replaced."
+echo "PASS [3]: only gateway 127.0.0.1:${PORT} is published, db network is internal=true, former direct port closed, apps run non-root with read-only /app, RLS isolates C01, only postgres is superuser, v1 keys replaced."
 
 echo "=== [4] Layer 4: every BI request in [2] is recorded 1-to-1 without PII, card data, tokens or key values ==="
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT log_id, actor_analyst_id, client_code, dataset, decision, returned_count FROM bi_audit_logs WHERE log_id > ${start_max_id}) t;" > "$TMP_DIR/audit.json"

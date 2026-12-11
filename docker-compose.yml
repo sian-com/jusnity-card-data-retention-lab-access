@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_DB: lab_commerce
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+      POSTGRES_PASSWORD: demo_pg_root_pass_v2_rotated
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     networks:
