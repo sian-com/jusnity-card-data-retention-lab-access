@@ -22,15 +22,38 @@ ready_ok=0
 for _ in $(seq 1 40); do
   shop_resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
   bi_resp="$(curl -fsS -m 2 "${BASE_URL}/bi/health" 2>/dev/null || true)"
-  if printf '%s' "$shop_resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")==sys.argv[1] and d.get("seed_orders")==6 else 1)' "$SHOP_ID" 2>/dev/null \
-    && printf '%s' "$bi_resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")==sys.argv[1] else 1)' "$BI_ID" 2>/dev/null; then
-    ready_ok=1
-    break
+  if [[ -n "$shop_resp" && -n "$bi_resp" ]]; then
+    variant_check="$(python3 -c '
+import json, sys
+try:
+    s = json.loads(sys.argv[1])
+    b = json.loads(sys.argv[2])
+except Exception:
+    print("retry")
+    sys.exit(0)
+if s.get("service") == sys.argv[3] and b.get("service") == sys.argv[4]:
+    sv, bv = s.get("variant"), b.get("variant")
+    if sv != "vulnerable-main" or bv != "vulnerable-main":
+        print(f"wrong_variant:{sv}/{bv}")
+    elif s.get("seed_orders") == 6:
+        print("ok")
+    else:
+        print("retry")
+else:
+    print("retry")
+' "$shop_resp" "$bi_resp" "$SHOP_ID" "$BI_ID" 2>/dev/null || echo "retry")"
+    if [[ "$variant_check" == "ok" ]]; then
+      ready_ok=1
+      break
+    elif [[ "$variant_check" == wrong_variant:* ]]; then
+      echo "FAIL: expected variant=vulnerable-main on ${BASE_URL}, got ${variant_check#wrong_variant:} (is hardened-solution running?)" >&2
+      exit 1
+    fi
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: ${SHOP_ID} / ${BI_ID} did not become ready on ${BASE_URL} (another service on this port?)" >&2
+  echo "ERROR: ${SHOP_ID} / ${BI_ID} (vulnerable-main) did not become ready on ${BASE_URL} (another service on this port?)" >&2
   exit 1
 fi
 
