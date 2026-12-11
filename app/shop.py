@@ -1,5 +1,6 @@
-"""教材用の通販受注 API（vulnerable main）。架空データだけを扱う。"""
+"""教材用の通販受注 API（hardened solution）。架空データだけを扱う。"""
 import os
+import secrets
 
 import psycopg
 from fastapi import FastAPI, HTTPException
@@ -8,9 +9,9 @@ from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-card-retention-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
-app = FastAPI(title="Lab Commerce Order API (vulnerable main)")
+app = FastAPI(title="Lab Commerce Order API (hardened solution)", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def db() -> psycopg.Connection:
@@ -39,6 +40,23 @@ def card_digits(number: str) -> str:
     return digits
 
 
+def card_brand(digits: str) -> str:
+    if digits.startswith("4"):
+        return "visa"
+    if digits[:2] in {"51", "52", "53", "54", "55"}:
+        return "mastercard"
+    return "other"
+
+
+def psp_tokenize(digits: str, card: CardIn) -> dict:
+    """教材用の決済代行スタブ。
+
+    カード情報は決済代行側へ渡したものとし、こちらには参照用のトークンと表示用の下4桁だけを返す。
+    実際の構成では、カード情報が加盟店のサーバーを通らない方式（リンク型・トークン型など）を選ぶ。
+    """
+    return {"psp_token": "psp_tok_" + secrets.token_hex(12), "brand": card_brand(digits), "last4": digits[-4:]}
+
+
 @app.get("/ready")
 def ready():
     with db() as conn:
@@ -63,17 +81,11 @@ def checkout(body: CheckoutIn):
                 "RETURNING order_id, order_code",
                 (cust["client_id"], cust["customer_id"], body.amount),
             ).fetchone()
-            # 決済の確定は後でまとめて行う設計のため、決済が終わるまでカード情報をそのまま保持している
+            # 層1：決済未完了の間も、カード番号・セキュリティコード・有効期限・名義は保持しない
+            token = psp_tokenize(digits, body.card)
             conn.execute(
-                "INSERT INTO order_payment_cards (order_id, card_number, card_cvc, card_exp, card_holder) "
-                "VALUES (%s, %s, %s, %s, %s)",
-                (
-                    order["order_id"],
-                    digits,
-                    body.card.cvc,
-                    f"{body.card.exp_month:02d}/{body.card.exp_year % 100:02d}",
-                    body.card.holder,
-                ),
+                "INSERT INTO order_payment_cards (order_id, psp_token, card_brand, card_last4) VALUES (%s, %s, %s, %s)",
+                (order["order_id"], token["psp_token"], token["brand"], token["last4"]),
             )
     return {"order_code": order["order_code"], "status": "pending_payment", "card_last4": digits[-4:]}
 
@@ -83,17 +95,17 @@ def complete(order_code: str):
     with db() as conn:
         with conn.transaction():
             row = conn.execute(
-                "SELECT o.order_id, p.card_number FROM orders o "
+                "SELECT o.order_id, p.psp_token FROM orders o "
                 "LEFT JOIN order_payment_cards p ON p.order_id = o.order_id "
                 "WHERE o.order_code = %s AND o.status = 'pending_payment' FOR UPDATE OF o",
                 (order_code,),
             ).fetchone()
             if not row:
                 raise HTTPException(status_code=409, detail="order_not_pending")
-            if not row["card_number"]:
+            if not row["psp_token"]:
                 raise HTTPException(status_code=409, detail="payment_method_missing")
-            # 教材用の決済スタブ：保持していたカード情報で決済が通ったものとする
+            # 教材用の決済スタブ：決済代行のトークンで決済が通ったものとする
             conn.execute("UPDATE orders SET status = 'paid' WHERE order_id = %s", (row["order_id"],))
-            # 決済が終わった受注のカード情報は消す
+            # 決済が終わった受注のトークンも消す
             conn.execute("DELETE FROM order_payment_cards WHERE order_id = %s", (row["order_id"],))
     return {"order_code": order_code, "status": "paid"}

@@ -1,4 +1,4 @@
-name: jusnity-lab-d68-main
+name: jusnity-lab-d68-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_commerce"]
       interval: 2s
@@ -18,23 +20,32 @@ services:
   shop:
     build: ./app
     environment:
-      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_commerce
+      # 通販本体だけが使う接続ロール（SUPERUSER ではない）
+      DATABASE_URL: postgresql://lab_shop:lab_shop_demo_pass_v2@db:5432/lab_commerce
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   bi:
     build: ./app
     command: ["uvicorn", "bi:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
-      # 設定の流用：BI ツールが通販本体と同じ接続ロール（SUPERUSER）で DB に入っている
-      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_commerce
+      # BI ツール専用の読み取りロール（集計に要る列だけを読め、監査記録の追記だけができる）
+      DATABASE_URL: postgresql://lab_bi_reader:lab_bi_reader_demo_pass_v2@db:5432/lab_commerce
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ：ゲートウェイを経由しない BI ツールの直通ポートがホスト側に開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_BI_DIRECT_PORT:-21981}:8001"
+    # 直通ポートは閉じ、ゲートウェイ経由（/bi/）だけで受ける
+    expose:
+      - "8001"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -45,3 +56,10 @@ services:
       - bi
     ports:
       - "127.0.0.1:${LAB_PORT:-21980}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true

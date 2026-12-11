@@ -1,8 +1,14 @@
--- 教材用の架空データベース（vulnerable main）
--- 実在の企業・サービス・個人・カードとは関係ありません。カード番号は Luhn 検算だけが通る架空の番号です。
+-- 教材用の架空データベース（hardened solution）
+-- 実在の企業・サービス・個人・カードとは関係ありません。
 
--- 設定の流用：通販本体と BI ツールが同じ接続ロールを使い、そのロールが SUPERUSER になっている
-CREATE ROLE lab_app LOGIN SUPERUSER PASSWORD 'lab_app_demo_pass';
+-- 層3：通販本体と BI ツールの接続ロールを分け、どちらも SUPERUSER にしない（パスワードも更新）
+CREATE ROLE lab_shop LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'lab_shop_demo_pass_v2';
+CREATE ROLE lab_bi_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'lab_bi_reader_demo_pass_v2';
+
+REVOKE ALL ON DATABASE lab_commerce FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_commerce TO lab_shop, lab_bi_reader;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_shop, lab_bi_reader;
 
 CREATE TABLE clients (
     client_id   SERIAL PRIMARY KEY,
@@ -34,24 +40,23 @@ CREATE TABLE orders (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 決済が終わっていない受注のカード情報を、後で決済を確定するためにそのまま保持している
--- （決済が終わると行を消すので、決済済みの受注のカード情報は残らない）
+-- 層1：決済未完了の間も、カード番号・セキュリティコード・有効期限は持たない。
+-- 決済代行（教材用スタブ）のトークンと、表示用の下4桁だけを持つ。
 CREATE TABLE order_payment_cards (
-    order_id    INT PRIMARY KEY REFERENCES orders(order_id) ON DELETE CASCADE,
-    card_number TEXT NOT NULL,
-    card_cvc    TEXT,
-    card_exp    TEXT NOT NULL,
-    card_holder TEXT NOT NULL,
-    stored_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    order_id     INT PRIMARY KEY REFERENCES orders(order_id) ON DELETE CASCADE,
+    psp_token    TEXT NOT NULL,
+    card_brand   TEXT NOT NULL,
+    card_last4   CHAR(4) NOT NULL CHECK (card_last4 ~ '^[0-9]{4}$'),
+    tokenized_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 外部サービスの鍵などの設定情報を DB にそのまま置いている
+-- 層3：漏れた v1 の値は無効にし、更新後の値だけを置く（BI ツールからは読めない）
 CREATE TABLE app_settings (
     setting_name  TEXT PRIMARY KEY,
     setting_value TEXT NOT NULL
 );
 
--- 監査用に作ったが、BI ツールからの書き込み処理が無い
+-- 層4：BI ツールへの要求の監査記録（個人情報・カード情報・トークン・鍵の値は入れない）
 CREATE TABLE bi_audit_logs (
     log_id           BIGSERIAL PRIMARY KEY,
     actor_analyst_id INT,
@@ -81,13 +86,29 @@ INSERT INTO orders (order_code, client_id, customer_id, amount, status, created_
     ('OD-6001', 2, 4, 7700, 'pending_payment', '2026-09-05 14:00:00+09'),
     ('OD-6002', 2, 5, 2500, 'paid',            '2026-09-06 15:00:00+09');
 
--- 決済未完了の3件だけカード情報が残っている（1件はセキュリティコードまで残っている）
-INSERT INTO order_payment_cards (order_id, card_number, card_cvc, card_exp, card_holder) VALUES
-    (2, '4900000000050024', NULL,  '08/29', 'HANAKO SATO'),
-    (3, '4900000000050032', '482', '11/30', 'ICHIRO SUZUKI'),
-    (5, '5200000000060019', NULL,  '02/31', 'MISAKI ITO');
+-- 層1：既存の決済未完了3件もトークンと下4桁だけにした（マスク処理後の状態）
+INSERT INTO order_payment_cards (order_id, psp_token, card_brand, card_last4) VALUES
+    (2, 'psp_tok_seed_od5002', 'visa',       '0024'),
+    (3, 'psp_tok_seed_od5003', 'visa',       '0032'),
+    (5, 'psp_tok_seed_od6001', 'mastercard', '0019');
 
 INSERT INTO app_settings (setting_name, setting_value) VALUES
-    ('mail_service_api_key', 'lab-mail-key-v1-demo-only'),
-    ('payment_secret_key',   'lab-psp-secret-v1-demo-only'),
+    ('mail_service_api_key', 'lab-mail-key-v2-rotated-demo'),
+    ('payment_secret_key',   'lab-psp-secret-v2-rotated-demo'),
     ('report_timezone',      'UTC+09:00');
+
+-- 層3：通販本体のロールは受注処理に要る表と操作だけ（app_settings・bi_audit_logs は触れない）
+GRANT SELECT (client_id, client_code) ON clients TO lab_shop;
+GRANT SELECT (customer_id, client_id, customer_ref) ON customers TO lab_shop;
+GRANT SELECT, INSERT ON orders TO lab_shop;
+GRANT UPDATE (status) ON orders TO lab_shop;
+GRANT SELECT, INSERT, DELETE ON order_payment_cards TO lab_shop;
+GRANT USAGE ON SEQUENCE order_code_seq, orders_order_id_seq TO lab_shop;
+
+-- 層3：BI ツールのロールは集計に要る列の SELECT と、監査記録の INSERT だけ
+-- （customers の氏名・電話・メール・住所、order_payment_cards、app_settings は読めない。監査記録は読めず書き換えられない）
+GRANT SELECT (client_id, client_code) ON clients TO lab_bi_reader;
+GRANT SELECT (customer_id, client_id, customer_ref, region) ON customers TO lab_bi_reader;
+GRANT SELECT (order_id, order_code, client_id, customer_id, amount, status, created_at) ON orders TO lab_bi_reader;
+GRANT INSERT (actor_analyst_id, client_code, dataset, decision, returned_count) ON bi_audit_logs TO lab_bi_reader;
+GRANT USAGE ON SEQUENCE bi_audit_logs_log_id_seq TO lab_bi_reader;

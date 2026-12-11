@@ -85,6 +85,23 @@ docker compose up -d --build
 docker compose down -v
 ```
 
+## `solution` ブランチで行った修正と、確かめた範囲（答え合わせ用）
+
+| 層 | 修正 | `verify_fixed.sh` が確かめること |
+|---|---|---|
+| 層1 カード情報の保持 | `shop.py` が決済代行スタブ `psp_tokenize()` でトークン化し、`order_payment_cards` にはトークン・ブランド・下4桁だけを書く。種データの決済未完了3件もトークンと下4桁だけにした | 実行ごとに作る架空カード番号3つ（ハイフン区切りを含む）で 201、短すぎる番号で 422、決済の確定で 200、二重確定で 409。`pg_dump` 全体に6つのカード番号が無く、全テキスト列にセキュリティコード4つが無い |
+| 層2 BI ツールの認可 | `bi.py` がトークンを毎回照合し（無い・不正は 401）、トークンの取引先以外は 403、提供しないデータセットは 404。`customers` は顧客コード・地域・受注数の集計だけ | 未認証・不正トークン5件が 401、他社指定3件が 403、`payment_cards`・`app_settings` が 404、C01 の `orders`・`customers` が 200 で決まった項目だけを返す。全応答に個人情報・カード番号・鍵の値が無い |
+| 層3 秘密情報・構成・DB 権限 | BI 直通ポートを閉じ、`backend` ネットワークを `internal: true` にした。接続ロールを `lab_shop` と `lab_bi_reader` に分け、どちらも非 SUPERUSER。鍵の値と DB パスワードを v2 に更新。アプリは非 root で動く | ホストに出ているのはゲートウェイの `127.0.0.1:21980` だけ、旧直通ポートは接続拒否、shop・bi の PID 1 が非 root、BI ロールで設定表・カード表・顧客の連絡先4列の読み取りと受注・監査記録の更新削除が `42501`、SUPERUSER は `postgres` だけ、v1 の鍵の値が DB に無い |
+| 層4 監査記録 | BI ツールへの要求を許可・拒否とも `bi_audit_logs` に1行ずつ書く（トークン・個人情報・カード情報・鍵の値は書かない） | 層2の13件の要求が、順番・担当者・取引先・データセット・判定・件数まで1対1で記録され、機微な値が含まれない |
+
+残る権限と、確かめていない範囲：
+
+- `lab_bi_reader` は `clients`（`client_id`, `client_code`）、`customers`（`customer_id`, `client_id`, `customer_ref`, `region`）、`orders`（7列すべて）を読めます。`bi_audit_logs` には5列の INSERT だけができ、読めません。`pg_catalog` などのシステムカタログは PostgreSQL の既定どおり読めます。
+- `lab_shop` は受注処理に要る列と操作（`orders` の SELECT・INSERT・`status` の UPDATE、`order_payment_cards` の SELECT・INSERT・DELETE など）だけを持ちます。
+- `shop`・`bi` は `frontend`（通常のネットワーク）にもつながっているため、外向きの通信は止めていません。`internal: true` で確かめているのは、DB がホストに出ていないことと、`backend` の構成だけです。
+- 鍵の更新は初期化 SQL の値を v2 にしただけで、自動の更新の仕組みは実装していません。メール送信・決済代行は教材用のスタブで、外部とは通信しません。
+- 決済代行スタブはカード情報を一度だけメモリで受け取ります。実際の構成では、カード情報が加盟店のサーバーを通らない方式を選ぶのが基本です。
+
 ## 関連リンク（Jusnity）
 
 - 解説記事：[決済未完了のカード情報の保持と BI ツール起点の不正アクセス｜CROS の事例と Docker 公開ラボ（Jusnity）](https://jusnity.shian.space/blog/card-data-retention-lab-access/)
